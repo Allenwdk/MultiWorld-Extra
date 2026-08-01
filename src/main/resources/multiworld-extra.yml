@@ -1,0 +1,10 @@
+# Default game mode when a dimension is not explicitly configured.
+# Valid values: survival, creative, adventure, spectator
+default_mode: survival
+
+# Per-dimension game mode overrides.
+# Key format: "namespace:path" (dimension Identifier string)
+dimension_modes:
+  "minecraft:overworld": survival
+  "minecraft:the_nether": adventure
+  "minecraft:the_end": spectator

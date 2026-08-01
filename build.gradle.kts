@@ -11,6 +11,7 @@ group = providers.gradleProperty("maven_group").get()
 
 	repositories {
 		maven { url = uri("https://maven.ladysnake.org/releases") }
+		mavenCentral()
 	}
 
 loom {
@@ -35,6 +36,11 @@ dependencies {
 	// CCA — api so Kotlin code can see EntityComponentInitializer interface.
 	api("dev.onyxstudios.cardinal-components-api:cardinal-components-base:${providers.gradleProperty("cca_version").get()}")
 	api("dev.onyxstudios.cardinal-components-api:cardinal-components-entity:${providers.gradleProperty("cca_version").get()}")
+
+	// SnakeYAML — for parsing multiworld-extra.yml config.
+	// Bundled into the mod JAR via include since Minecraft 26.2 doesn't expose it at runtime.
+	implementation("org.yaml:snakeyaml:2.3")
+	include("org.yaml:snakeyaml:2.3")
 }
 
 tasks.processResources {

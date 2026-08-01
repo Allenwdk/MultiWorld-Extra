@@ -8,7 +8,7 @@ class MultiWorldExtra : ModInitializer {
     private val LOGGER = LoggerFactory.getLogger("multiworld-extra")
 
     override fun onInitialize() {
-        // Dimension switch event: save origin → conditionally load destination (MWI pattern).
+        // Dimension switch event: save origin → apply game mode → conditionally load destination.
         ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL.register { player, originLevel, destLevel ->
             val comp = ModComponents.COMPONENT_KEY.get(player)
             val originDim = InventorySwap.getEffectiveDimensionKey(originLevel.dimension())
@@ -21,6 +21,9 @@ class MultiWorldExtra : ModInitializer {
             // Always save the origin dimension's inventory to memory.
             comp.saveInventory(player, originDim)
             LOGGER.info("[MWE-KT] After saveInventory — memory now has {} dimensions", comp.getInventoryCount())
+
+            // Apply game mode for the destination dimension (based on actual dim, not normalized).
+            DimGameModeConfig.applyGameMode(player, destLevel.dimension())
 
             // Only load destination if it differs from origin (shared dims keep inventory).
             if (originDim != destDim) {
