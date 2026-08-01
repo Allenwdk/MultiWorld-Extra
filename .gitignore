@@ -48,8 +48,7 @@ net/
 # loom cache
 .cache/
 
-# gradle wrapper jar (generated)
-gradle/wrapper/gradle-wrapper.jar
+
 
 # subproject: MultiworldInventories (Reference project)
 MultiworldInventories/
