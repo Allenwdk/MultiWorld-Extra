@@ -1,0 +1,55 @@
+# gradle
+.gradle/
+build/
+out/
+classes/
+
+# eclipse
+*.launch
+
+# idea
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# vscode
+.settings/
+.vscode/
+bin/
+.classpath
+.project
+
+# trae
+.trae/
+
+# mimocode
+.mimocode/
+
+# macos
+*.DS_Store
+
+# fabric
+run/
+fabric-docs/
+
+# java
+hs_err_*.log
+replay_*.log
+*.hprof
+*.jfr
+
+# kotlin
+.kotlin/
+
+# decompiled minecraft classes
+net/
+
+# loom cache
+.cache/
+
+# gradle wrapper jar (generated)
+gradle/wrapper/gradle-wrapper.jar
+
+# subproject: MultiworldInventories (Reference project)
+MultiworldInventories/

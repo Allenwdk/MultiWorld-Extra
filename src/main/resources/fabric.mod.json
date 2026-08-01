@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "multiworld-extra",
+  "version": "${version}",
+  "name": "MultiWorld Extra",
+  "description": "Per-dimension inventory persistence with automatic client sync.",
+  "authors": ["Allenwdk"],
+  "contact": {},
+  "license": "MIT",
+  "icon": "assets/multiworld-extra/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.allenwdk.multiworldextra.MultiWorldExtra"
+    ],
+    "cardinal-components-entity": [
+      "com.allenwdk.multiworldextra.ModComponentsInitializer"
+    ]
+  },
+  "mixins": [
+    "multiworld-extra.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~26.2",
+    "java": ">=21",
+    "fabric-api": "*",
+    "cardinal-components": ">=8.0.1"
+  },
+  "custom": {
+    "cardinal-components": [
+      "multiworld-extra:per_world_inventory"
+    ]
+  }
+}
