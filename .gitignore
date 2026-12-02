@@ -33,6 +33,9 @@ bin/
 run/
 fabric-docs/
 
+# test/dev run logs
+logs/
+
 # java
 hs_err_*.log
 replay_*.log

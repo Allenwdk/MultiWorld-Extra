@@ -9,10 +9,10 @@ plugins {
 version = providers.gradleProperty("mod_version").get()
 group = providers.gradleProperty("maven_group").get()
 
-	repositories {
-		maven { url = uri("https://maven.ladysnake.org/releases") }
-		mavenCentral()
-	}
+repositories {
+	maven { url = uri("https://maven.ladysnake.org/releases") }
+	mavenCentral()
+}
 
 loom {
 	splitEnvironmentSourceSets()
@@ -31,7 +31,7 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	implementation("net.fabricmc.fabric-api:fabric-api:${providers.gradleProperty("fabric_api_version").get()}")
-    implementation("net.fabricmc:fabric-language-kotlin:${providers.gradleProperty("fabric_kotlin_version").get()}")
+	implementation("net.fabricmc:fabric-language-kotlin:${providers.gradleProperty("fabric_kotlin_version").get()}")
 
 	// CCA — api so Kotlin code can see EntityComponentInitializer interface.
 	api("dev.onyxstudios.cardinal-components-api:cardinal-components-base:${providers.gradleProperty("cca_version").get()}")
@@ -41,6 +41,15 @@ dependencies {
 	// Bundled into the mod JAR via include since Minecraft 26.2 doesn't expose it at runtime.
 	implementation("org.yaml:snakeyaml:2.3")
 	include("org.yaml:snakeyaml:2.3")
+
+	// 单元测试：纯 JUnit 5 + Loom 提供的 MC 类（测试不经过 Knot/Mixin，无需 fabric-loader-junit）。
+	testImplementation(platform("org.junit:junit-bom:5.11.4"))
+	testImplementation("org.junit.jupiter:junit-jupiter")
+	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+	useJUnitPlatform()
 }
 
 tasks.processResources {

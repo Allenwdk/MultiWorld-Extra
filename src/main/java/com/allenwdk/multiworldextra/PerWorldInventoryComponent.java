@@ -1,8 +1,8 @@
 package com.allenwdk.multiworldextra;
 
 import net.minecraft.core.HolderLookup;
-import net.minecraft.nbt.*;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.*;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
@@ -16,316 +16,297 @@ import org.slf4j.Logger;
 import java.util.*;
 
 /**
- * Per-world inventory component — CCA registered for persistence.
- * Uses the MWI approach: single-layer via CCA writeData/readData (player NBT),
- * no independent SavedData disk file, no memory caching with disk fallback.
+ * 按维度持久化玩家背包的 CCA 组件。
+ * 数据安全约定：快照与活背包之间永远防御性拷贝；读取失败不清空内存；
+ * 无法解析的维度/物品原始 NBT 会被隔离保留并在下次保存时原样回写。
  */
 public class PerWorldInventoryComponent implements AutoSyncedComponent, CopyableComponent<PerWorldInventoryComponent> {
 
     private static final Logger LOGGER = org.slf4j.LoggerFactory.getLogger("multiworld-extra");
     private static final int CURRENT_VERSION = 1;
 
-    /** Shared dimensions all map to OVERWORLD as a single cache key. */
+    private static final int MAIN_INVENTORY_SIZE = 36;
+    private static final int ARMOR_SIZE = 4;
+    private static final int ARMOR_SLOT_OFFSET = 36;
+    private static final int OFFHAND_SLOT = 40;
+
+    /** 共享维度（主世界/下界/末地）统一归一化为 OVERWORLD 键。 */
     private static final Set<ResourceKey<Level>> SHARED_DIMENSIONS = Set.of(
         Level.OVERWORLD,
         Level.NETHER,
         Level.END
     );
 
-    /** Per-dimension snapshot — each dimension maps to a PlayerInventorySnapshot. */
     private final Map<ResourceKey<Level>, PlayerInventorySnapshot> inventories = new HashMap<>();
 
-    // ── Codec: Mojang datafixer-friendly serialization ──────────────────────
+    /** 解析失败的维度原始 NBT（键为维度字符串），保存时原样回写，避免静默丢数据。 */
+    private final Map<String, CompoundTag> preservedRawDimensions = new HashMap<>();
 
-    /** Per-dimension snapshot record with its own Codec. */
     public record PlayerInventorySnapshot(
         List<ItemStack> items,
         List<ItemStack> armor,
         List<ItemStack> offhand
     ) {}
 
-    // ── CCA persistence: writeData/readData called by CCA on entity save/load ─
+    record DecodedInventories(
+        Map<ResourceKey<Level>, PlayerInventorySnapshot> inventories,
+        Map<String, CompoundTag> preservedRaw
+    ) {}
 
-    /** Called by CCA when the player entity is saved (logout, respawn, dimension switch). */
+    private record DecodedList(List<ItemStack> stacks, boolean complete) {}
+
+    // ── CCA 持久化 ──────────────────────────────────────────────────────────
+
     @Override
     public void writeData(net.minecraft.world.level.storage.ValueOutput out) {
         try {
-            LOGGER.info("[MWE-MC] writeData called — {} inventories in memory: {}",
-                inventories.size(), inventories.keySet());
-
-            // Use manual NBT encoding (avoids ItemStack.CODEC list validator rejecting air).
-            CompoundTag root = new CompoundTag();
-
-            for (Map.Entry<ResourceKey<Level>, PlayerInventorySnapshot> e : inventories.entrySet()) {
-                var key = e.getKey();
-                var snap = e.getValue();
-                LOGGER.info("[MWE-MC] writeData: dim={} items={} armor={} offhand={}",
-                    key.identifier(),
-                    snap.items().size(),
-                    snap.armor().size(),
-                    snap.offhand().size());
-
-                CompoundTag dimTag = new CompoundTag();
-                saveItemStacksToNbt("items", snap.items(), dimTag);
-                saveItemStacksToNbt("armor", snap.armor(), dimTag);
-                saveItemStacksToNbt("offhand", snap.offhand(), dimTag);
-
-                root.put(key.identifier().toString(), dimTag);
-            }
-
+            CompoundTag root = encodeInventories(inventories, preservedRawDimensions);
             CompoundTag nbt = new CompoundTag();
             nbt.putInt("version", CURRENT_VERSION);
             nbt.put("inventories", root);
             out.store("inventories", CompoundTag.CODEC, nbt);
-            LOGGER.info("[MWE-MC] writeData: finished writing {} dims to NBT", inventories.size());
+            LOGGER.debug("[MWE-MC] writeData: {} dims ({} preserved raw)", inventories.size(), preservedRawDimensions.size());
         } catch (Exception e) {
-            LOGGER.error("[MWE-MC] writeData failed", e);
+            LOGGER.error("[MWE-MC] writeData failed — persisted data may be stale", e);
         }
     }
 
-    /** Called by CCA when the player entity is loaded (join, respawn, dimension switch). */
     @Override
     public void readData(net.minecraft.world.level.storage.ValueInput in) {
         try {
-            LOGGER.info("[MWE-MC] readData called — clearing current map ({}) and loading from NBT", inventories.size());
-
             var nbtOpt = in.read("inventories", CompoundTag.CODEC);
             if (nbtOpt.isEmpty()) {
-                LOGGER.info("[MWE-MC] readData: no 'inventories' field in NBT — fresh player");
+                LOGGER.debug("[MWE-MC] readData: no data — fresh player");
                 inventories.clear();
+                preservedRawDimensions.clear();
                 return;
             }
 
-            var rootNbt = nbtOpt.get();
-            int version = rootNbt.getInt("version").orElse(1); // default to current for backward compat
+            CompoundTag rootNbt = nbtOpt.get();
+            int version = rootNbt.getInt("version").orElse(CURRENT_VERSION);
+            DecodedInventories decoded = decodeInventories(rootNbt);
 
-            if (version != CURRENT_VERSION) {
-                LOGGER.warn("[MWE-MC] readData: version mismatch {} ≠ {}, skipping", version, CURRENT_VERSION);
-                inventories.clear();
-                return;
-            }
-
-            var innersNbtOpt = rootNbt.get("inventories");
-            if (!(innersNbtOpt instanceof CompoundTag inner)) {
-                LOGGER.info("[MWE-MC] readData: no 'inventories' sub-field — fresh player");
-                inventories.clear();
+            // 未知版本且完全读不出数据时保留内存现状，避免把空结果写回造成永久丢失。
+            if (version != CURRENT_VERSION && decoded.inventories().isEmpty() && decoded.preservedRaw().isEmpty()) {
+                LOGGER.error("[MWE-MC] readData: version {} yielded no readable data — keeping current memory", version);
                 return;
             }
 
             inventories.clear();
-
-            for (String dimKey : inner.keySet()) {
-                try {
-                    ResourceKey<Level> key = ResourceKey.create(
-                        Registries.DIMENSION,
-                        Identifier.parse(dimKey)
-                    );
-                    var dimTagOpt = inner.getCompound(dimKey);
-                    if (dimTagOpt.isEmpty()) continue;
-
-                    List<ItemStack> items = loadItemStacksFromNbt("items", dimTagOpt.get());
-                    List<ItemStack> armor = loadItemStacksFromNbt("armor", dimTagOpt.get());
-                    List<ItemStack> offhand = loadItemStacksFromNbt("offhand", dimTagOpt.get());
-
-                    inventories.put(key, new PlayerInventorySnapshot(items, armor, offhand));
-                    LOGGER.info("[MWE-MC] readData: loaded dim={} items={} armor={} offhand={}",
-                        key.identifier(),
-                        items.size(),
-                        armor.size(),
-                        offhand.size());
-                } catch (Exception e) {
-                    LOGGER.warn("[MWE-MC] readData: failed to load dimension key '{}'", dimKey, e);
-                }
-            }
-
-            if (inventories.isEmpty()) {
-                LOGGER.info("[MWE-MC] readData: NO data loaded from NBT (fresh or empty player)");
-            } else {
-                LOGGER.info("[MWE-MC] readData: SUCCESS — {} dimensions restored to memory", inventories.size());
-            }
+            inventories.putAll(decoded.inventories());
+            preservedRawDimensions.clear();
+            preservedRawDimensions.putAll(decoded.preservedRaw());
+            LOGGER.debug("[MWE-MC] readData: {} dims restored, {} preserved raw", inventories.size(), preservedRawDimensions.size());
         } catch (Exception e) {
-            LOGGER.error("[MWE-MC] readData failed", e);
+            // 不清空内存：下次保存仍会写出当前已知数据。
+            LOGGER.error("[MWE-MC] readData failed — keeping current memory", e);
         }
     }
 
-    // ── Manual NBT encoding/decoding (bypasses ItemStack.CODEC.listOf() validator) ─
+    // ── 编解码（静态方法便于单元测试） ──────────────────────────────────────
 
-    /** Encode a list of item stacks to NBT — each entry is an individual compound tag. */
-    private void saveItemStacksToNbt(String key, List<ItemStack> stacks, CompoundTag parent) {
+    static CompoundTag encodeInventories(Map<ResourceKey<Level>, PlayerInventorySnapshot> inventories,
+                                         Map<String, CompoundTag> preservedRaw) {
+        CompoundTag root = new CompoundTag();
+        for (var e : inventories.entrySet()) {
+            String dimKey = e.getKey().identifier().toString();
+            root.put(dimKey, encodeSnapshot(e.getValue(), preservedRaw.get(dimKey)));
+        }
+        // 没有活快照的隔离维度原样回写。
+        for (var e : preservedRaw.entrySet()) {
+            if (!root.contains(e.getKey())) {
+                root.put(e.getKey(), e.getValue());
+            }
+        }
+        return root;
+    }
+
+    static DecodedInventories decodeInventories(CompoundTag rootNbt) {
+        Map<ResourceKey<Level>, PlayerInventorySnapshot> parsed = new HashMap<>();
+        Map<String, CompoundTag> preserved = new HashMap<>();
+
+        int version = rootNbt.getInt("version").orElse(CURRENT_VERSION);
+        if (version != CURRENT_VERSION) {
+            LOGGER.warn("[MWE-MC] decodeInventories: version {} != {} — attempting best-effort read", version, CURRENT_VERSION);
+        }
+
+        if (!(rootNbt.get("inventories") instanceof CompoundTag inner)) {
+            return new DecodedInventories(parsed, preserved);
+        }
+
+        for (String dimKey : inner.keySet()) {
+            var dimTagOpt = inner.getCompound(dimKey);
+            if (dimTagOpt.isEmpty()) continue;
+            CompoundTag dimTag = dimTagOpt.get();
+            try {
+                ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, Identifier.parse(dimKey));
+                DecodedList items = loadItemStacksFromNbt("items", dimTag, dimKey);
+                DecodedList armor = loadItemStacksFromNbt("armor", dimTag, dimKey);
+                DecodedList offhand = loadItemStacksFromNbt("offhand", dimTag, dimKey);
+                parsed.put(key, new PlayerInventorySnapshot(items.stacks(), armor.stacks(), offhand.stacks()));
+                if (!items.complete() || !armor.complete() || !offhand.complete()) {
+                    preserved.put(dimKey, dimTag);
+                }
+            } catch (Exception e) {
+                LOGGER.error("[MWE-MC] decodeInventories: dimension '{}' failed — preserving raw NBT", dimKey, e);
+                preserved.put(dimKey, dimTag);
+            }
+        }
+        return new DecodedInventories(parsed, preserved);
+    }
+
+    private static CompoundTag encodeSnapshot(PlayerInventorySnapshot snap, CompoundTag preservedRaw) {
+        CompoundTag dimTag = new CompoundTag();
+        saveItemStacksToNbt("items", snap.items(), dimTag, preservedRaw);
+        saveItemStacksToNbt("armor", snap.armor(), dimTag, preservedRaw);
+        saveItemStacksToNbt("offhand", snap.offhand(), dimTag, preservedRaw);
+        return dimTag;
+    }
+
+    /** 按列表顺序编码；空槽写空 compound。无法解码的原始物品 NBT 在槽位仍为空时原样保留。 */
+    private static void saveItemStacksToNbt(String key, List<ItemStack> stacks, CompoundTag parent, CompoundTag preservedRaw) {
         if (stacks == null || stacks.isEmpty()) return;
 
+        ListTag preserved = preservedRaw != null && preservedRaw.get(key) instanceof ListTag lt ? lt : null;
         ListTag list = new ListTag();
-        for (ItemStack stack : stacks) {
-            if (stack.isEmpty()) {
-                // Write empty stack as a compound with only a "Slot" byte — codec parses it as air.
-                CompoundTag empty = new CompoundTag();
-                empty.putByte("Slot", (byte) 0);
-                list.add(empty);
+        for (int i = 0; i < stacks.size(); i++) {
+            ItemStack stack = stacks.get(i);
+            if (!stack.isEmpty()) {
+                var encoded = ItemStack.CODEC.encodeStart(NbtOps.INSTANCE, stack).result();
+                if (encoded.isPresent()) {
+                    list.add(encoded.get());
+                } else {
+                    LOGGER.error("[MWE-MC] encode failed for {} in list '{}' — item will be lost", stack, key);
+                    list.add(new CompoundTag());
+                }
             } else {
-                var result = ItemStack.CODEC.encodeStart(NbtOps.INSTANCE, stack);
-                list.add(result.result().orElse(new CompoundTag()));
+                CompoundTag rawItem = preserved != null && i < preserved.size()
+                    ? preserved.getCompound(i).orElse(null) : null;
+                if (rawItem != null && rawItem.contains("id")) {
+                    list.add(rawItem);
+                } else {
+                    list.add(new CompoundTag());
+                }
             }
         }
         parent.put(key, list);
     }
 
-    /** Decode a list of item stacks from NBT — each entry is an individual compound tag. */
-    private List<ItemStack> loadItemStacksFromNbt(String key, CompoundTag parent) {
-        Tag tag = parent.get(key);
-        ListTag list;
-        if (tag instanceof ListTag lt) {
-            list = lt;
-        } else {
-            return Collections.emptyList();
+    private static DecodedList loadItemStacksFromNbt(String key, CompoundTag parent, String dimKey) {
+        if (!(parent.get(key) instanceof ListTag list)) {
+            return new DecodedList(Collections.emptyList(), true);
         }
         List<ItemStack> result = new ArrayList<>(list.size());
+        boolean complete = true;
         for (int i = 0; i < list.size(); i++) {
             var nbtOpt = list.getCompound(i);
             if (nbtOpt.isEmpty() || !nbtOpt.get().contains("id")) {
-                // Empty tag or no "id" field → empty stack.
                 result.add(ItemStack.EMPTY);
+                continue;
+            }
+            var parsed = ItemStack.CODEC.parse(NbtOps.INSTANCE, nbtOpt.get()).result();
+            if (parsed.isPresent()) {
+                result.add(parsed.get());
             } else {
-                var res = ItemStack.CODEC.parse(NbtOps.INSTANCE, nbtOpt.get());
-                result.add(res.result().orElse(ItemStack.EMPTY));
+                complete = false;
+                LOGGER.error("[MWE-MC] decode failed: dim={} list='{}' index={} raw={} — raw NBT preserved",
+                    dimKey, key, i, nbtOpt.get());
+                result.add(ItemStack.EMPTY);
             }
         }
-        return result;
+        return new DecodedList(result, complete);
     }
 
-    // ── Network sync (AutoSyncedComponent) — uses default implementations ─────
+    // ── 网络同步：纯服务端数据，不需要客户端 ────────────────────────────────
 
     @Override public boolean isRequiredOnClient() { return false; }
 
-    // ── Respawn copy (CopyableComponent) — CCA v8 signature with registryLookup ─
+    // ── 重生复制 ────────────────────────────────────────────────────────────
 
-    /** Deep-copy all dimension snapshots from another component. */
     @Override
     public void copyFrom(PerWorldInventoryComponent other, HolderLookup.Provider registries) {
-        LOGGER.info("[MWE-MC] copyFrom called — copying {} inventories from old to new player",
-            other.inventories.size());
-
         inventories.clear();
-        for (Map.Entry<ResourceKey<Level>, PlayerInventorySnapshot> e : other.inventories.entrySet()) {
-            List<ItemStack> items = new ArrayList<>(e.getValue().items.size());
-            for (ItemStack it : e.getValue().items)
-                items.add(it.isEmpty() ? ItemStack.EMPTY : it.copy());
-            List<ItemStack> armor = new ArrayList<>(e.getValue().armor.size());
-            for (ItemStack it : e.getValue().armor)
-                armor.add(it.isEmpty() ? ItemStack.EMPTY : it.copy());
-            List<ItemStack> offhand = new ArrayList<>(e.getValue().offhand.size());
-            for (ItemStack it : e.getValue().offhand)
-                offhand.add(it.isEmpty() ? ItemStack.EMPTY : it.copy());
-            inventories.put(e.getKey(), new PlayerInventorySnapshot(items, armor, offhand));
+        for (var e : other.inventories.entrySet()) {
+            inventories.put(e.getKey(), copySnapshot(e.getValue()));
         }
-        LOGGER.info("[MWE-MC] copyFrom: done — {} inventories copied to new player", inventories.size());
+        preservedRawDimensions.clear();
+        for (var e : other.preservedRawDimensions.entrySet()) {
+            preservedRawDimensions.put(e.getKey(), e.getValue().copy());
+        }
+        LOGGER.debug("[MWE-MC] copyFrom: {} dims copied", inventories.size());
     }
 
-    // ── Shared dimension mapping ─────────────────────────────────────────────
+    private static PlayerInventorySnapshot copySnapshot(PlayerInventorySnapshot snap) {
+        List<ItemStack> items = new ArrayList<>(snap.items().size());
+        for (ItemStack it : snap.items()) items.add(copyOf(it));
+        List<ItemStack> armor = new ArrayList<>(snap.armor().size());
+        for (ItemStack it : snap.armor()) armor.add(copyOf(it));
+        List<ItemStack> offhand = new ArrayList<>(snap.offhand().size());
+        for (ItemStack it : snap.offhand()) offhand.add(copyOf(it));
+        return new PlayerInventorySnapshot(items, armor, offhand);
+    }
 
-    /** Map Overworld/Nether/End to OVERWORLD as a shared key. */
+    private static ItemStack copyOf(ItemStack stack) {
+        return stack.isEmpty() ? ItemStack.EMPTY : stack.copy();
+    }
+
+    // ── 共享维度归一化 ──────────────────────────────────────────────────────
+
     private ResourceKey<Level> getEffectiveKey(ResourceKey<Level> key) {
-        if (SHARED_DIMENSIONS.contains(key)) {
-            return Level.OVERWORLD;
-        }
-        return key;
+        return SHARED_DIMENSIONS.contains(key) ? Level.OVERWORLD : key;
     }
 
-    // ── Public API (called from MultiWorldExtra.kt dimension switch event) ────
+    // ── 公开 API（由维度切换事件调用） ──────────────────────────────────────
 
-    /**
-     * Save the current state of a player's inventory into memory for a given dimension.
-     */
     public void saveInventory(ServerPlayer player, ResourceKey<Level> dimensionKey) {
         ResourceKey<Level> effectiveKey = getEffectiveKey(dimensionKey);
-
         Inventory inv = player.getInventory();
 
-        LOGGER.info("[MWE-MC] saveInventory: saving dim={} (effective={}) — containerSize={}",
-            dimensionKey.identifier(), effectiveKey.identifier(), inv.getContainerSize());
-
-        // Save main inventory items (36 slots: hotbar + regular).
-        List<ItemStack> items = new ArrayList<>(36);
-        int itemCount = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack slot = inv.getItem(i);
-            if (!slot.isEmpty()) itemCount++;
-            items.add(slot.isEmpty() ? ItemStack.EMPTY : slot.copy());
+        List<ItemStack> items = new ArrayList<>(MAIN_INVENTORY_SIZE);
+        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) {
+            items.add(copyOf(inv.getItem(i)));
         }
 
-        // Save armor (slots 36-39).
-        List<ItemStack> armor = new ArrayList<>(4);
-        for (int i = 0; i < 4; i++) {
-            if (inv.getContainerSize() > 36 + i) {
-                ItemStack slot = inv.getItem(36 + i);
-                armor.add(slot.isEmpty() ? ItemStack.EMPTY : slot.copy());
-            } else {
-                armor.add(ItemStack.EMPTY);
-            }
+        List<ItemStack> armor = new ArrayList<>(ARMOR_SIZE);
+        for (int i = 0; i < ARMOR_SIZE; i++) {
+            int slot = ARMOR_SLOT_OFFSET + i;
+            armor.add(slot < inv.getContainerSize() ? copyOf(inv.getItem(slot)) : ItemStack.EMPTY);
         }
 
-        // Save offhand (slot 40 — inventory.offhand).
-        List<ItemStack> offhand;
-        try {
-            ItemStack oh = inv.getItem(40);
-            offhand = List.of(oh.isEmpty() ? ItemStack.EMPTY : oh.copy());
-        } catch (Exception e) {
-            LOGGER.warn("[MWE-MC] saveInventory: offhand access failed for dim {}", effectiveKey.identifier(), e);
-            offhand = List.of(ItemStack.EMPTY);
-        }
+        List<ItemStack> offhand = new ArrayList<>(1);
+        offhand.add(OFFHAND_SLOT < inv.getContainerSize() ? copyOf(inv.getItem(OFFHAND_SLOT)) : ItemStack.EMPTY);
 
-        this.inventories.put(effectiveKey, new PlayerInventorySnapshot(items, armor, offhand));
-        LOGGER.info("[MWE-MC] saveInventory: dim={} stored — {} non-empty items, {} armor, {} offhand",
-            effectiveKey.identifier(), itemCount,
-            (int)armor.stream().filter(s -> !s.isEmpty()).count(),
-            (int)offhand.stream().filter(s -> !s.isEmpty()).count());
+        inventories.put(effectiveKey, new PlayerInventorySnapshot(items, armor, offhand));
+        LOGGER.debug("[MWE-MC] saveInventory: dim={}", effectiveKey.identifier());
     }
 
-    /**
-     * Load inventory from memory for a given dimension.
-     */
     public void loadInventory(ServerPlayer player, ResourceKey<Level> dimensionKey) {
         ResourceKey<Level> effectiveKey = getEffectiveKey(dimensionKey);
-
-        PlayerInventorySnapshot snap = this.inventories.get(effectiveKey);
+        PlayerInventorySnapshot snap = inventories.get(effectiveKey);
         if (snap == null) {
-            LOGGER.info("[MWE-MC] loadInventory: dim={} NOT in memory — keeping current inventory as fresh start",
-                effectiveKey.identifier());
+            // 首次进入该维度：按设计保留玩家当前背包。
+            LOGGER.debug("[MWE-MC] loadInventory: dim={} not in memory — keeping current inventory", effectiveKey.identifier());
             return;
         }
 
         Inventory inv = player.getInventory();
-
-        LOGGER.info("[MWE-MC] loadInventory: dim={} found in memory — items={} armor={} offhand={}",
-            effectiveKey.identifier(),
-            snap.items().size(),
-            snap.armor().size(),
-            snap.offhand().size());
-
-        // Apply items to main inventory slots (0-35).
-        for (int i = 0; i < Math.min(snap.items().size(), 36); i++) {
-            inv.setItem(i, snap.items().get(i));
+        // 必须拷贝：否则活背包与快照共享可变 ItemStack，死亡掉落/实体合并会污染快照。
+        for (int i = 0; i < Math.min(snap.items().size(), MAIN_INVENTORY_SIZE); i++) {
+            inv.setItem(i, copyOf(snap.items().get(i)));
         }
-        // Apply armor (inventory slots 36-39).
-        for (int i = 0; i < Math.min(snap.armor().size(), 4); i++) {
-            if (inv.getContainerSize() > 36 + i) {
-                inv.setItem(36 + i, snap.armor().get(i));
+        for (int i = 0; i < Math.min(snap.armor().size(), ARMOR_SIZE); i++) {
+            int slot = ARMOR_SLOT_OFFSET + i;
+            if (slot < inv.getContainerSize()) {
+                inv.setItem(slot, copyOf(snap.armor().get(i)));
             }
         }
-        // Apply offhand (inventory slot 40 — inventory.offhand).
-        if (snap.offhand().size() > 0) {
-            inv.setItem(40, snap.offhand().get(0));
+        if (!snap.offhand().isEmpty() && OFFHAND_SLOT < inv.getContainerSize()) {
+            inv.setItem(OFFHAND_SLOT, copyOf(snap.offhand().get(0)));
         }
-
-        LOGGER.info("[MWE-MC] loadInventory: dim={} applied to player", effectiveKey.identifier());
+        LOGGER.debug("[MWE-MC] loadInventory: dim={} applied", effectiveKey.identifier());
     }
 
-    /** Return the number of cached dimension snapshots (for debugging). */
     public int getInventoryCount() {
         return inventories.size();
-    }
-
-    /** Return an unmodifiable view of all loaded inventories (for debugging). */
-    public Map<ResourceKey<Level>, PlayerInventorySnapshot> getInventories() {
-        return Map.copyOf(inventories);
     }
 }

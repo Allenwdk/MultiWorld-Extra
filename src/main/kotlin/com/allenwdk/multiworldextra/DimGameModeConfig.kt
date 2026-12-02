@@ -6,12 +6,14 @@ import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.GameType
 import net.minecraft.world.level.Level
 import org.slf4j.LoggerFactory
+import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.constructor.SafeConstructor
 import java.io.FileInputStream
 
 /**
- * YAML config loader for per-dimension game mode settings.
- * Reads [configDir]/multiworld-extra.yml and provides game mode lookup by dimension.
+ * 按维度配置游戏模式的 YAML 配置加载器。
+ * 读取 [configDir]/multiworld-extra.yml，按文件修改时间自动热重载。
  */
 object DimGameModeConfig {
 
@@ -20,93 +22,95 @@ object DimGameModeConfig {
 
     private var defaultMode: GameType = GameType.SURVIVAL
     private val dimensionModes = mutableMapOf<String, GameType>()
-    private var loaded = false
+    private var lastModified = 0L
 
-    /** Lazily load the config file from the Fabric config directory. */
+    /** 按文件 mtime 检测变更并（重）加载；单条坏配置只跳过该条，不影响整份配置。 */
     private fun ensureLoaded() {
-        if (loaded) return
-        val path = FabricLoader.getInstance().configDir.resolve(CONFIG_FILE_NAME)
+        val file = FabricLoader.getInstance().configDir.resolve(CONFIG_FILE_NAME).toFile()
+        if (!file.exists()) {
+            try {
+                file.writeText(defaultConfigText())
+                LOGGER.info("[MWE-KT] Config not found, created default: {}", file)
+            } catch (e: Exception) {
+                LOGGER.warn("[MWE-KT] Failed to create default config", e)
+            }
+        }
+
+        val mtime = file.lastModified()
+        if (mtime != 0L && mtime == lastModified) return
 
         try {
-            if (!path.toFile().exists()) {
-                LOGGER.info("[MWE-KT] Config not found, creating default: {}", path)
-                path.toFile().writeText(buildDefaultConfig())
-            }
+            // SafeConstructor 禁止 YAML 实例化任意 Java 对象。
+            val yaml = Yaml(SafeConstructor(LoaderOptions()))
+            val data = FileInputStream(file).use { yaml.load<Any>(it) }
+            val map = data as? Map<*, *> ?: emptyMap<Any, Any>()
 
-            val yaml = Yaml()
-            val data = yaml.load<Map<String, Any>>(FileInputStream(path.toFile()))
-                ?: emptyMap()
-
-            // Parse default mode.
-            val defaultStr = (data["default_mode"] as? String)?.lowercase() ?: "survival"
+            val defaultStr = (map["default_mode"] as? String)?.lowercase() ?: "survival"
             defaultMode = parseGameType(defaultStr) ?: GameType.SURVIVAL
 
-            // Parse per-dimension modes.
             dimensionModes.clear()
-            @Suppress("UNCHECKED_CAST")
-            val dimModes = data["dimension_modes"] as? Map<String, String> ?: emptyMap()
-            for ((dimKey, modeStr) in dimModes) {
-                val gt = parseGameType(modeStr.lowercase())
-                if (gt != null) {
-                    dimensionModes[dimKey] = gt
-                } else {
-                    LOGGER.warn("[MWE-KT] Invalid game mode '{}' for dimension '{}', skipping", modeStr, dimKey)
+            val dimModes = map["dimension_modes"] as? Map<*, *>
+            if (dimModes != null) {
+                for ((k, v) in dimModes) {
+                    val dimKey = k as? String
+                    val modeStr = v as? String
+                    if (dimKey == null || modeStr == null) {
+                        LOGGER.warn("[MWE-KT] Invalid dimension_modes entry ({}: {}), skipping", k, v)
+                        continue
+                    }
+                    val gt = parseGameType(modeStr.lowercase())
+                    if (gt != null) {
+                        dimensionModes[dimKey] = gt
+                    } else {
+                        LOGGER.warn("[MWE-KT] Invalid game mode '{}' for dimension '{}', skipping", modeStr, dimKey)
+                    }
                 }
             }
 
+            lastModified = mtime
             LOGGER.info("[MWE-KT] Config loaded: default={}, {} dimension overrides",
                 defaultMode, dimensionModes.size)
         } catch (e: Exception) {
             LOGGER.warn("[MWE-KT] Failed to load config, falling back to defaults", e)
             defaultMode = GameType.SURVIVAL
             dimensionModes.clear()
+            // 记录 mtime：坏文件不会每次调用都重试，修复保存后自动重载。
+            lastModified = mtime
         }
-
-        loaded = true
     }
 
-    /** Build the default YAML content. */
-    private fun buildDefaultConfig(): String =
-        """
-        |# Default game mode when a dimension is not explicitly configured.
-        |# Valid values: survival, creative, adventure, spectator
-        |default_mode: survival
-        |
-        |# Per-dimension game mode overrides.
-        |# Key format: "namespace:path" (dimension Identifier string)
-        |dimension_modes:
-        |  "minecraft:overworld": survival
-        |  "minecraft:the_nether": adventure
-        |  "minecraft:the_end": spectator
-        """.trimMargin()
+    /** 默认配置以打包资源 multiworld-extra.yml 为唯一来源。 */
+    private fun defaultConfigText(): String =
+        DimGameModeConfig::class.java.getResourceAsStream("/$CONFIG_FILE_NAME")?.use {
+            it.readBytes().toString(Charsets.UTF_8)
+        } ?: "default_mode: survival\n"
 
-    /** Parse a game mode string to GameType. Returns null on invalid input. */
     private fun parseGameType(name: String): GameType? = try {
         GameType.byName(name)
     } catch (_: Exception) {
         null
     }
 
-    /**
-     * Look up the configured game mode for a dimension.
-     * Falls back to [defaultMode] if the dimension is not explicitly configured.
-     */
     @JvmStatic
     fun getGameModeForDimension(dimension: ResourceKey<Level>): GameType {
         ensureLoaded()
-        val dimStr = dimension.identifier().toString()
-        return dimensionModes[dimStr] ?: defaultMode
+        return dimensionModes[dimension.identifier().toString()] ?: defaultMode
     }
 
     /**
-     * Apply the configured game mode to a player for the given destination dimension.
-     * Called after dimension switch, before/after inventory load.
+     * 维度切换时应用游戏模式：源/目标维度配置的模式相同则保持玩家当前模式
+     * （不覆盖管理员手动设置的模式），不同才切换为目标维度的配置模式。
      */
     @JvmStatic
-    fun applyGameMode(player: ServerPlayer, dimension: ResourceKey<Level>) {
-        val gameType = getGameModeForDimension(dimension)
-        LOGGER.info("[MWE-KT] Applying game mode {} for dimension {}",
-            gameType, dimension.identifier())
-        player.setGameMode(gameType)
+    fun applyGameModeForSwitch(player: ServerPlayer, origin: ResourceKey<Level>, destination: ResourceKey<Level>) {
+        val originMode = getGameModeForDimension(origin)
+        val destMode = getGameModeForDimension(destination)
+        if (originMode == destMode) {
+            LOGGER.debug("[MWE-KT] Same configured mode {} for {} → {} — keeping current mode",
+                originMode, origin.identifier(), destination.identifier())
+            return
+        }
+        LOGGER.debug("[MWE-KT] Applying game mode {} for dimension {}", destMode, destination.identifier())
+        player.setGameMode(destMode)
     }
 }

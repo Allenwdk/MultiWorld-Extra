@@ -5,32 +5,31 @@ import net.fabricmc.api.ModInitializer
 import org.slf4j.LoggerFactory
 
 class MultiWorldExtra : ModInitializer {
-    private val LOGGER = LoggerFactory.getLogger("multiworld-extra")
+    companion object {
+        private val LOGGER = LoggerFactory.getLogger("multiworld-extra")
+    }
 
     override fun onInitialize() {
-        // Dimension switch event: save origin → apply game mode → conditionally load destination.
+        // 维度切换：保存源维度 → 按配置处理游戏模式 → 目标维度不同时加载。
         ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL.register { player, originLevel, destLevel ->
-            val comp = ModComponents.COMPONENT_KEY.get(player)
-            val originDim = InventorySwap.getEffectiveDimensionKey(originLevel.dimension())
-            val destDim = InventorySwap.getEffectiveDimensionKey(destLevel.dimension())
+            try {
+                val comp = ModComponents.COMPONENT_KEY.get(player)
+                val originDim = InventorySwap.getEffectiveDimensionKey(originLevel.dimension())
+                val destDim = InventorySwap.getEffectiveDimensionKey(destLevel.dimension())
 
-            LOGGER.info("[MWE-KT] DIM SWITCH: player={} from {} → {}",
-                player.gameProfile.name, originDim.toString(), destDim.toString())
-            LOGGER.info("[MWE-KT] Before save — memory has {} dimensions", comp.getInventoryCount())
+                LOGGER.debug("[MWE-KT] DIM SWITCH: player={} {} → {}",
+                    player.gameProfile.name, originDim, destDim)
 
-            // Always save the origin dimension's inventory to memory.
-            comp.saveInventory(player, originDim)
-            LOGGER.info("[MWE-KT] After saveInventory — memory now has {} dimensions", comp.getInventoryCount())
+                comp.saveInventory(player, originDim)
+                DimGameModeConfig.applyGameModeForSwitch(player, originLevel.dimension(), destLevel.dimension())
 
-            // Apply game mode for the destination dimension (based on actual dim, not normalized).
-            DimGameModeConfig.applyGameMode(player, destLevel.dimension())
-
-            // Only load destination if it differs from origin (shared dims keep inventory).
-            if (originDim != destDim) {
-                comp.loadInventory(player, destDim)
-                LOGGER.info("[MWE-KT] After loadInventory — memory still has {} dimensions", comp.getInventoryCount())
-            } else {
-                LOGGER.info("[MWE-KT] Same dimension (shared), skipping load")
+                // 共享维度归一化后相同则不加载，保持当前背包。
+                if (originDim != destDim) {
+                    comp.loadInventory(player, destDim)
+                }
+            } catch (e: Exception) {
+                // 事件处理器抛异常会直接崩服，这里兜底并记录。
+                LOGGER.error("[MWE-KT] dimension switch handling failed for {}", player.gameProfile.name, e)
             }
         }
     }
