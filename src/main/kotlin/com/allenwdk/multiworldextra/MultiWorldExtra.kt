@@ -2,6 +2,7 @@ package com.allenwdk.multiworldextra
 
 import net.fabricmc.fabric.api.entity.event.v1.ServerEntityLevelChangeEvents
 import net.fabricmc.api.ModInitializer
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents
 import org.slf4j.LoggerFactory
 
 class MultiWorldExtra : ModInitializer {
@@ -10,6 +11,12 @@ class MultiWorldExtra : ModInitializer {
     }
 
     override fun onInitialize() {
+        ServerLifecycleEvents.SERVER_STARTED.register(PortalDestinationConfig::load)
+        ServerLifecycleEvents.END_DATA_PACK_RELOAD.register { server, _, success ->
+            if (success) PortalDestinationConfig.load(server)
+        }
+        ServerLifecycleEvents.SERVER_STOPPED.register(PortalDestinationConfig::clear)
+
         // 维度切换：保存源维度 → 按配置处理游戏模式 → 目标维度不同时加载。
         ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL.register { player, originLevel, destLevel ->
             try {

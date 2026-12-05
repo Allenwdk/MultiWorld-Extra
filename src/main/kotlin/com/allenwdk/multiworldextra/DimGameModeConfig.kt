@@ -1,15 +1,10 @@
 package com.allenwdk.multiworldextra
 
-import net.fabricmc.loader.api.FabricLoader
 import net.minecraft.resources.ResourceKey
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.GameType
 import net.minecraft.world.level.Level
 import org.slf4j.LoggerFactory
-import org.yaml.snakeyaml.LoaderOptions
-import org.yaml.snakeyaml.Yaml
-import org.yaml.snakeyaml.constructor.SafeConstructor
-import java.io.FileInputStream
 
 /**
  * 按维度配置游戏模式的 YAML 配置加载器。
@@ -18,7 +13,6 @@ import java.io.FileInputStream
 object DimGameModeConfig {
 
     private val LOGGER = LoggerFactory.getLogger("multiworld-extra")
-    private const val CONFIG_FILE_NAME = "multiworld-extra.yml"
 
     private var defaultMode: GameType = GameType.SURVIVAL
     private val dimensionModes = mutableMapOf<String, GameType>()
@@ -26,24 +20,13 @@ object DimGameModeConfig {
 
     /** 按文件 mtime 检测变更并（重）加载；单条坏配置只跳过该条，不影响整份配置。 */
     private fun ensureLoaded() {
-        val file = FabricLoader.getInstance().configDir.resolve(CONFIG_FILE_NAME).toFile()
-        if (!file.exists()) {
-            try {
-                file.writeText(defaultConfigText())
-                LOGGER.info("[MWE-KT] Config not found, created default: {}", file)
-            } catch (e: Exception) {
-                LOGGER.warn("[MWE-KT] Failed to create default config", e)
-            }
-        }
+        val file = MultiWorldConfig.file()
 
         val mtime = file.lastModified()
         if (mtime != 0L && mtime == lastModified) return
 
         try {
-            // SafeConstructor 禁止 YAML 实例化任意 Java 对象。
-            val yaml = Yaml(SafeConstructor(LoaderOptions()))
-            val data = FileInputStream(file).use { yaml.load<Any>(it) }
-            val map = data as? Map<*, *> ?: emptyMap<Any, Any>()
+            val map = MultiWorldConfig.read(file)
 
             val defaultStr = (map["default_mode"] as? String)?.lowercase() ?: "survival"
             defaultMode = parseGameType(defaultStr) ?: GameType.SURVIVAL
@@ -78,12 +61,6 @@ object DimGameModeConfig {
             lastModified = mtime
         }
     }
-
-    /** 默认配置以打包资源 multiworld-extra.yml 为唯一来源。 */
-    private fun defaultConfigText(): String =
-        DimGameModeConfig::class.java.getResourceAsStream("/$CONFIG_FILE_NAME")?.use {
-            it.readBytes().toString(Charsets.UTF_8)
-        } ?: "default_mode: survival\n"
 
     private fun parseGameType(name: String): GameType? = try {
         GameType.byName(name)

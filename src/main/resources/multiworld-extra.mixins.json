@@ -3,6 +3,8 @@
 	"package": "com.allenwdk.multiworldextra.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"mixins": [
+		"EndPortalBlockMixin",
+		"NetherPortalBlockMixin",
 		"ServerPlayerDimensionMixin"
 	],
 	"injectors": {

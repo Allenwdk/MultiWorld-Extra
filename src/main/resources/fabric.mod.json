@@ -3,7 +3,7 @@
   "id": "multiworld-extra",
   "version": "${version}",
   "name": "MultiWorld Extra",
-  "description": "按维度持久化玩家背包，并支持按维度配置游戏模式。",
+  "description": "按维度持久化玩家背包，并支持按维度配置游戏模式和传送门目标。",
   "authors": ["Allenwdk"],
   "contact": {},
   "license": "MIT",

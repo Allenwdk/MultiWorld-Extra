@@ -10,3 +10,7 @@ dimension_modes:
   "minecraft:overworld": survival
   "minecraft:the_nether": survival
   "minecraft:the_end": survival
+
+# 可选的传送门目标。按来源维度填写 nether（下界门）和 end（末地门）。
+# 每个方向单独配置。未填写的传送门沿用原版规则。
+portal_destinations: {}
